@@ -1,30 +1,46 @@
 name: 'Update apt indexes'
 description: >
-  Make sure the Ubuntu archive is configured as an apt source, then run
-  `apt-get update` with retries.
+  Run `apt-get update` with retries, and make sure the Ubuntu archive is
+  among the indexes it loaded.
 runs:
   using: 'composite'
   steps:
-    - name: Ensure the Ubuntu archive is an apt source
-      # Some ubuntu-26.04 runner images (seen on 20261207.23) ship without any
-      # Ubuntu archive source: `apt-get update` only fetches the third-party
-      # repositories and every Ubuntu package is "Unable to locate". Restore
-      # the standard sources when none is configured; on a healthy image this
-      # step does nothing.
+    - name: apt-get update
+      # Some ubuntu-26.04 runners (seen on image 20261207.23) come up without a
+      # working Ubuntu archive source: `apt-get update` succeeds but only
+      # fetches the third-party repositories, and every Ubuntu package is then
+      # "Unable to locate". Other runners on the same image are fine, so check
+      # what apt actually loaded rather than what the source files say, and add
+      # the standard Ubuntu sources only when the archive is missing.
       shell: bash
       run: |
-        if grep -rqsE 'archive\.ubuntu\.com|ports\.ubuntu\.com|apt-mirrors\.txt' \
-            /etc/apt/sources.list /etc/apt/sources.list.d/; then
-          echo "Ubuntu archive source present."
+        update() {
+          for i in 1 2 3; do
+            if sudo apt-get update; then
+              return 0
+            fi
+            echo "apt-get update failed (attempt $i), retrying..."
+            sudo rm -rf /var/lib/apt/lists/*
+            sleep $((i * 5))
+          done
+          return 1
+        }
+        . /etc/os-release
+        has_archive() {
+          apt-cache policy | grep -q "o=Ubuntu,a=${VERSION_CODENAME},"
+        }
+
+        update
+        if has_archive; then
           exit 0
         fi
-        . /etc/os-release
-        echo "::warning::No Ubuntu archive apt source on this runner; adding one for ${VERSION_CODENAME}."
+
+        echo "::warning::apt loaded no Ubuntu archive index for ${VERSION_CODENAME}; adding the standard sources."
         signed_by=""
         if [ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ]; then
           signed_by="Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg"
         fi
-        sudo tee /etc/apt/sources.list.d/ubuntu.sources > /dev/null <<SOURCES
+        sudo tee /etc/apt/sources.list.d/ubuntu-archive-fallback.sources > /dev/null <<SOURCES
         Types: deb
         URIs: http://azure.archive.ubuntu.com/ubuntu/
         Suites: ${VERSION_CODENAME} ${VERSION_CODENAME}-updates ${VERSION_CODENAME}-backports
@@ -37,16 +53,10 @@ runs:
         Components: main restricted universe multiverse
         ${signed_by}
         SOURCES
-        cat /etc/apt/sources.list.d/ubuntu.sources
-    - name: apt-get update
-      shell: bash
-      run: |
-        for i in 1 2 3; do
-          if sudo apt-get update; then
-            exit 0
-          fi
-          echo "apt-get update failed (attempt $i), retrying..."
-          sudo rm -rf /var/lib/apt/lists/*
-          sleep $((i * 5))
-        done
-        exit 1
+        cat /etc/apt/sources.list.d/ubuntu-archive-fallback.sources
+
+        update
+        if ! has_archive; then
+          echo "::error::Still no Ubuntu archive index for ${VERSION_CODENAME} after adding the standard sources."
+          exit 1
+        fi
